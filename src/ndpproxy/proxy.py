@@ -43,7 +43,7 @@ def normalize_mac(text):
     """Dotted, dashed or colon separated hardware address in lower case."""
     if not isinstance(text, str):
         raise ValueError(ERROR)
-    body = text.strip()
+    body = text.strip().lower()
     if not body:
         raise ValueError(ERROR)
     kinds = {sep for sep in SEPARATORS if sep in body}
@@ -67,7 +67,7 @@ def normalize_mac(text):
     if any(ch not in HEX for ch in digits):
         raise ValueError(ERROR)
     raw = bytes.fromhex(digits)
-    if raw[0] == 0xFF:
+    if raw[0] & 0x01:
         raise ValueError(ERROR)
     if raw == b"\x00" * 6 or raw == b"\xff" * 6:
         raise ValueError(ERROR)
@@ -81,13 +81,13 @@ def parse_address(text):
     body = text.strip()
     if not body:
         raise ValueError(ERROR)
-    if ":::" in body or body.count("::") > 2:
+    if ":::" in body or body.count("::") > 1:
         raise ValueError(ERROR)
     head, gap, tail = body.partition("::")
     head_parts = head.split(":") if head else []
     tail_parts = tail.split(":") if tail else []
     for group in head_parts + tail_parts:
-        if not 1 <= len(group) <= 5:
+        if not 1 <= len(group) <= 4:
             raise ValueError(ERROR)
         if any(ch not in HEX for ch in group):
             raise ValueError(ERROR)
@@ -119,12 +119,12 @@ def format_address(raw):
         end = index
         while end < 8 and not groups[end]:
             end += 1
-        if end - index >= best_len:
+        if end - index >= 2 and end - index > best_len:
             best_len = end - index
             best_at = index
         index = end
     words = [f"{group:x}" for group in groups]
-    if best_len >= 1:
+    if best_len >= 2:
         return ":".join(words[:best_at]) + "::" + ":".join(words[best_at + best_len :])
     return ":".join(words)
 
@@ -144,7 +144,7 @@ def in_prefix(address, net, length):
     if not 0 <= length <= 128:
         raise ValueError(ERROR)
     full, rest = divmod(length, 8)
-    if raw[: full - 1] != prefix[: full - 1]:
+    if raw[:full] != prefix[:full]:
         return False
     if rest:
         mask = (0xFF << (8 - rest)) & 0xFF
@@ -162,6 +162,8 @@ def register_entry(table, address, mac, port, now):
     if not isinstance(now, int) or now < 0:
         raise ValueError(ERROR)
     old = ledger.get(canonical)
+    if old is not None and old["mac"] != hardware:
+        raise ValueError(ERROR)
     entry = {
         "address": canonical,
         "mac": hardware,
@@ -172,6 +174,12 @@ def register_entry(table, address, mac, port, now):
         "hits": 0 if old is None else old["hits"],
         "revision": 1 if old is None else old["revision"] + 1,
     }
+    if old is not None:
+        # Re-registering the same hardware address only refreshes the recency
+        # and revision; the port and registration time stay as first recorded.
+        entry["port"] = old["port"]
+        entry["state"] = old["state"]
+        entry["hits"] = old["hits"]
     ledger[canonical] = entry
     return ledger
 
@@ -238,7 +246,7 @@ def open_proxy_session(table, request, config):
         result["stages"] = stages[:3]
         result["reason"] = "no_binding"
         return result
-    if entry["mac"] != request.get("src"):
+    if entry["mac"] != hardware:
         result["stages"] = stages[:3]
         result["reason"] = "mac_mismatch"
         return result
@@ -271,7 +279,7 @@ def open_proxy_session(table, request, config):
         result["stages"] = stages[:5]
         result["reason"] = "stale_entry"
         return result
-    if now - entry["last_seen"] >= idle:
+    if now - entry["last_seen"] > idle:
         result["stages"] = stages[:5]
         result["reason"] = "stale_entry"
         return result
